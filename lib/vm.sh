@@ -155,3 +155,67 @@ vm_create() {
   done
   return "$rc"
 }
+
+# extract_root_disk_size_bytes <path-to-qcow2> -> echoes size in bytes via qemu-img
+# (We re-extract from the qcow2 itself rather than parse XML disk size, since libvirt
+# XML doesn't always carry capacity. The qcow2 virtual-size is authoritative.)
+extract_root_disk_size_bytes() {
+  local qcow="$1"
+  qemu-img info --output=json "$qcow" | awk -F': ' '/"virtual-size"/ {gsub(/[, ]/, "", $2); print $2; exit}'
+}
+
+vm_redeploy() {
+  local name="$1"
+  local state_dir; state_dir="$(vm_state_dir "$name")"
+
+  for f in disk0.qcow2 seed.iso domain.xml .meta; do
+    [[ -e "${state_dir}/${f}" ]] || { log_error "missing ${state_dir}/${f}; cannot redeploy"; return 1; }
+  done
+
+  local os; os="$(read_meta "$name")"
+  log_step "ensuring base image $os is cached"
+  local base; base="$(ensure_image "$os")" || return 1
+
+  # Refresh XML if domain is defined.
+  if virsh dominfo "$name" >/dev/null 2>&1; then
+    log_step "refreshing saved domain.xml from libvirt"
+    virsh dumpxml --inactive "$name" > "${state_dir}/domain.xml.new"
+    mv "${state_dir}/domain.xml.new" "${state_dir}/domain.xml"
+  fi
+
+  # Capture root disk size before wiping.
+  local root_bytes; root_bytes="$(extract_root_disk_size_bytes "${state_dir}/disk0.qcow2")"
+
+  # Stop and undefine.
+  if virsh domstate "$name" 2>/dev/null | grep -q running; then
+    log_step "destroying running domain $name"
+    virsh destroy "$name" >/dev/null
+  fi
+  if virsh dominfo "$name" >/dev/null 2>&1; then
+    log_step "undefining $name"
+    virsh undefine "$name" --nvram >/dev/null 2>&1 || virsh undefine "$name" >/dev/null
+  fi
+
+  # Recreate root disk
+  log_step "wiping and recreating disk0 from backing $base"
+  rm -f "${state_dir}/disk0.qcow2"
+  create_thin_clone "$base" "${state_dir}/disk0.qcow2"
+  if [[ -n "$root_bytes" ]]; then
+    qemu-img resize -q "${state_dir}/disk0.qcow2" "$root_bytes"
+  fi
+
+  # Define + start + verify
+  log_step "defining and starting $name"
+  virsh define "${state_dir}/domain.xml" >/dev/null
+  virsh start "$name" >/dev/null
+
+  log_step "waiting for IP"
+  local ip
+  if ip="$(wait_for_ip "$name" 180)"; then
+    log_info "$name is up at $ip"
+    echo "$ip"
+    return 0
+  fi
+  log_error "$name redeployed but no IP discovered"
+  return 1
+}
