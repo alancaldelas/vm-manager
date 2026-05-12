@@ -274,3 +274,44 @@ vm_ssh() {
 vm_console() {
   exec virsh console "$1"
 }
+
+images_list() {
+  local dir; dir="$(cloud_dir)"
+  [[ -d "$dir" ]] || { log_info "no cached images"; return 0; }
+  printf '%-20s %s\n' "OS" "SIZE"
+  local f
+  for f in "${dir}"/*.qcow2; do
+    [[ -f "$f" ]] || continue
+    local name; name="$(basename "$f" .qcow2)"
+    local size; size="$(du -h "$f" | awk '{print $1}')"
+    printf '%-20s %s\n' "$name" "$size"
+  done
+}
+
+images_pull() {
+  ensure_image "$1"
+}
+
+images_rm() {
+  local os="$1"
+  local path="$(cloud_dir)/${os}.qcow2"
+  [[ -f "$path" ]] || { log_error "no cached image: $os"; return 1; }
+
+  # Warn if any VM uses this as a backing file.
+  local base; base="$(vm_state_base)"
+  local d in_use=""
+  for d in "${base}"/*/disk0.qcow2; do
+    [[ -f "$d" ]] || continue
+    local backing
+    backing="$(qemu-img info --output=json "$d" 2>/dev/null | grep -o '"backing-filename"[^"]*"[^"]*"' | tail -n1)"
+    [[ "$backing" == *"${os}.qcow2"* ]] && in_use+="$(basename "$(dirname "$d")") "
+  done
+  if [[ -n "$in_use" ]]; then
+    log_warn "image $os is the backing file for: $in_use"
+    log_warn "deleting would break those VMs on redeploy. Re-run with --force to proceed."
+    [[ "${2:-}" == "--force" ]] || return 1
+  fi
+
+  rm -f "$path" "${path}.sha256"
+  log_info "removed cached image: $os"
+}
