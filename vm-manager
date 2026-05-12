@@ -117,7 +117,9 @@ cmd_create() {
 
   [[ -z "$name" ]] && { log_error "name required"; usage_create; return 2; }
   [[ -z "$os"   ]] && { log_error "--os required";  usage_create; return 2; }
-  [[ -z "$ssh_key" ]] && ssh_key="$(default_ssh_key)" || true
+  if [[ -z "$ssh_key" ]]; then
+    ssh_key="$(default_ssh_key)" || { log_error "no ssh public key found in ~/.ssh/; pass --ssh-key"; return 1; }
+  fi
   require_ssh_key "$ssh_key"
   [[ -z "$user" ]] && user="$(default_cloud_user "$os")"
 

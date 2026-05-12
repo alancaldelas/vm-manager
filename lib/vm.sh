@@ -5,21 +5,21 @@ vm_state_base() {
   echo "${VM_MANAGER_STATE_BASE:-/var/lib/libvirt/images/vm-manager}"
 }
 
-vm_state_dir() {
-  printf '%s/%s\n' "$(vm_state_base)" "$1"
+# validate_vm_name <name>
+# Reject names that could traverse paths, contain shell metacharacters, or
+# confuse libvirt. Permits letters, digits, dot, dash, underscore.
+# Must start with a letter or digit.
+validate_vm_name() {
+  local name="${1:-}"
+  if [[ -z "$name" || ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    log_error "invalid VM name: '${name}' (must match ^[A-Za-z0-9][A-Za-z0-9._-]*$)"
+    return 1
+  fi
 }
 
-vm_lock() {
-  # Acquire lockfile for the named VM, run callback, release.
-  local name="$1"; shift
-  local dir; dir="$(vm_state_dir "$name")"
-  mkdir -p "$dir"
-  exec 9>"${dir}/.lock"
-  flock -x 9
-  "$@"
-  local rc=$?
-  flock -u 9
-  return "$rc"
+vm_state_dir() {
+  validate_vm_name "$1" || return 1
+  printf '%s/%s\n' "$(vm_state_base)" "$1"
 }
 
 write_meta() {
@@ -159,9 +159,17 @@ vm_create() {
 # extract_root_disk_size_bytes <path-to-qcow2> -> echoes size in bytes via qemu-img
 # (We re-extract from the qcow2 itself rather than parse XML disk size, since libvirt
 # XML doesn't always carry capacity. The qcow2 virtual-size is authoritative.)
+# Fails loudly with non-zero exit if the size can't be parsed. Critical for redeploy:
+# silently returning empty would shrink the redeployed VM to the base image's default size.
 extract_root_disk_size_bytes() {
-  local qcow="$1"
-  qemu-img info --output=json "$qcow" | awk -F': ' '/"virtual-size"/ {gsub(/[, ]/, "", $2); print $2; exit}'
+  local qcow="$1" json bytes
+  json="$(qemu-img info --output=json "$qcow")" || { log_error "qemu-img info failed on $qcow"; return 1; }
+  bytes="$(echo "$json" | awk -F'[:,]' '/"virtual-size"/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')"
+  if [[ ! "$bytes" =~ ^[0-9]+$ ]]; then
+    log_error "could not parse virtual-size from qemu-img info on $qcow"
+    return 1
+  fi
+  echo "$bytes"
 }
 
 vm_redeploy() {
@@ -183,8 +191,9 @@ vm_redeploy() {
     mv "${state_dir}/domain.xml.new" "${state_dir}/domain.xml"
   fi
 
-  # Capture root disk size before wiping.
-  local root_bytes; root_bytes="$(extract_root_disk_size_bytes "${state_dir}/disk0.qcow2")"
+  # Capture root disk size before wiping. Fail hard if we can't read it,
+  # otherwise the redeployed VM would silently shrink to the base image size.
+  local root_bytes; root_bytes="$(extract_root_disk_size_bytes "${state_dir}/disk0.qcow2")" || return 1
 
   # Stop and undefine.
   if virsh domstate "$name" 2>/dev/null | grep -q running; then
@@ -200,9 +209,7 @@ vm_redeploy() {
   log_step "wiping and recreating disk0 from backing $base"
   rm -f "${state_dir}/disk0.qcow2"
   create_thin_clone "$base" "${state_dir}/disk0.qcow2"
-  if [[ -n "$root_bytes" ]]; then
-    qemu-img resize -q "${state_dir}/disk0.qcow2" "$root_bytes"
-  fi
+  qemu-img resize -q "${state_dir}/disk0.qcow2" "$root_bytes"
 
   # Define + start + verify
   log_step "defining and starting $name"

@@ -110,7 +110,11 @@ _xml_devices() {
   # Root disk
   _xml_disk_qcow2 "$root_disk" "vda"
 
-  # Data disks - vdb, vdc, ...
+  # Data disks - vdb, vdc, ..., vdz. Cap at 25 since vd{ would be invalid.
+  if [[ "${#_data_disks_ref[@]}" -gt 25 ]]; then
+    log_error "too many data disks (${#_data_disks_ref[@]}); max 25 (vdb..vdz)"
+    return 1
+  fi
   local i=1
   for d in "${_data_disks_ref[@]:-}"; do
     [[ -z "$d" ]] && continue

@@ -27,3 +27,33 @@ setup() {
   [[ "$output" == "Fedora44" ]]
   rm -rf "$VM_MANAGER_STATE_BASE"
 }
+
+@test "validate_vm_name accepts safe names" {
+  run -0 validate_vm_name foo
+  run -0 validate_vm_name web-1
+  run -0 validate_vm_name node.example
+  run -0 validate_vm_name k8s_worker
+}
+
+@test "validate_vm_name rejects path traversal" {
+  run validate_vm_name "../../etc"
+  [[ "$status" -ne 0 ]]
+  run validate_vm_name "foo/bar"
+  [[ "$status" -ne 0 ]]
+  run validate_vm_name ".hidden"
+  [[ "$status" -ne 0 ]]
+}
+
+@test "validate_vm_name rejects shell metacharacters" {
+  run validate_vm_name 'foo;rm -rf'
+  [[ "$status" -ne 0 ]]
+  run validate_vm_name 'foo$bar'
+  [[ "$status" -ne 0 ]]
+  run validate_vm_name ''
+  [[ "$status" -ne 0 ]]
+}
+
+@test "vm_state_dir rejects invalid name" {
+  run vm_state_dir "../../etc"
+  [[ "$status" -ne 0 ]]
+}
