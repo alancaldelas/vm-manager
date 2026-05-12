@@ -56,3 +56,20 @@ setup() {
   run -0 extract_ubuntu_sha "${PROJECT_ROOT}/fixtures/ubuntu-sha256sums-sample.txt" ubuntu-24.04-server-cloudimg-amd64.img
   [[ "$output" == "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890" ]]
 }
+
+@test "verify_sha256 succeeds for matching hash" {
+  local tmp; tmp="$(mktemp)"
+  echo "hello" > "$tmp"
+  # sha256 of "hello\n" is:
+  local hash="5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+  run -0 verify_sha256 "$tmp" "$hash"
+  rm -f "$tmp"
+}
+
+@test "verify_sha256 fails for mismatching hash" {
+  local tmp; tmp="$(mktemp)"
+  echo "hello" > "$tmp"
+  run verify_sha256 "$tmp" "0000000000000000000000000000000000000000000000000000000000000000"
+  [[ "$status" -ne 0 ]]
+  rm -f "$tmp"
+}
