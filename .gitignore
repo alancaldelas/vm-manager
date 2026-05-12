@@ -1,0 +1,4 @@
+*.swp
+*.tmp
+*.partial
+.DS_Store
