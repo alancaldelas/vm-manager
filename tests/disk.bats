@@ -45,3 +45,44 @@ setup() {
   run -0 size_to_kib 2G
   [[ "$output" == "2097152" ]]
 }
+
+@test "create_thin_clone produces a qcow2 with the expected backing file" {
+  skip_if_no_qemu_img
+  local tmpdir; tmpdir="$(mktemp -d)"
+  local base="${tmpdir}/base.qcow2"
+  local out="${tmpdir}/disk0.qcow2"
+
+  qemu-img create -f qcow2 "$base" 1M >/dev/null
+  run -0 create_thin_clone "$base" "$out"
+
+  run -0 qemu-img info --output=json "$out"
+  [[ "$output" == *'"backing-filename":'* ]]
+  [[ "$output" == *"base.qcow2"* ]]
+
+  rm -rf "$tmpdir"
+}
+
+@test "resize_disk grows a qcow2 to requested size" {
+  skip_if_no_qemu_img
+  local tmpdir; tmpdir="$(mktemp -d)"
+  local out="${tmpdir}/data.qcow2"
+
+  qemu-img create -f qcow2 "$out" 10M >/dev/null
+  run -0 resize_disk "$out" 50M
+  run -0 qemu-img info --output=json "$out"
+  [[ "$output" == *'"virtual-size": 52428800'* ]]
+
+  rm -rf "$tmpdir"
+}
+
+@test "create_blank_disk creates a qcow2 at requested size" {
+  skip_if_no_qemu_img
+  local tmpdir; tmpdir="$(mktemp -d)"
+  local out="${tmpdir}/blank.qcow2"
+
+  run -0 create_blank_disk "$out" 100M
+  run -0 qemu-img info --output=json "$out"
+  [[ "$output" == *'"virtual-size": 104857600'* ]]
+
+  rm -rf "$tmpdir"
+}
