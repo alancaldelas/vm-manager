@@ -219,3 +219,58 @@ vm_redeploy() {
   log_error "$name redeployed but no IP discovered"
   return 1
 }
+
+vm_destroy() {
+  local name="$1" assume_yes="${2:-false}"
+  local state_dir; state_dir="$(vm_state_dir "$name")"
+
+  if [[ "$assume_yes" != "true" ]]; then
+    read -r -p "Destroy ${name} and delete all on-disk state at ${state_dir}? [y/N] " ans
+    [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]] || { log_info "aborted"; return 1; }
+  fi
+
+  if virsh domstate "$name" 2>/dev/null | grep -q running; then
+    virsh destroy "$name" >/dev/null
+  fi
+  if virsh dominfo "$name" >/dev/null 2>&1; then
+    virsh undefine "$name" --nvram >/dev/null 2>&1 || virsh undefine "$name" >/dev/null
+  fi
+  rm -rf "$state_dir"
+  log_info "destroyed $name"
+}
+
+vm_list() {
+  local base; base="$(vm_state_base)"
+  [[ -d "$base" ]] || { log_info "no vm-manager VMs"; return 0; }
+  printf '%-20s %-10s %-15s %s\n' "NAME" "STATE" "IP" "OS"
+  local d
+  for d in "${base}"/*; do
+    [[ -d "$d" ]] || continue
+    local name; name="$(basename "$d")"
+    local state="undefined" ip="-" os
+    os="$(cat "${d}/.meta" 2>/dev/null || echo '?')"
+    if virsh dominfo "$name" >/dev/null 2>&1; then
+      state="$(virsh domstate "$name" 2>/dev/null)"
+    fi
+    if [[ "$state" == "running" ]]; then
+      ip="$(discover_ip "$name" 2>/dev/null || echo '-')"
+    fi
+    printf '%-20s %-10s %-15s %s\n' "$name" "$state" "$ip" "$os"
+  done
+}
+
+vm_ip() {
+  local name="$1"
+  discover_ip "$name" || { log_error "could not discover IP for $name"; return 1; }
+}
+
+vm_ssh() {
+  local name="$1"; shift
+  local ip; ip="$(discover_ip "$name")" || return 1
+  local user; user="$(default_cloud_user "$(read_meta "$name")")" || user="root"
+  exec ssh -o StrictHostKeyChecking=accept-new "${user}@${ip}" "$@"
+}
+
+vm_console() {
+  exec virsh console "$1"
+}
