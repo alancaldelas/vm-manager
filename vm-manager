@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# vm-manager - bash CLI for libvirt VM lifecycle.
+# See: interview-prep/Claude/2026-05-12-vm-manager-design.md
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB="${SCRIPT_DIR}/lib"
+
+# shellcheck source=lib/log.sh
+source "${LIB}/log.sh"
+# shellcheck source=lib/preflight.sh
+source "${LIB}/preflight.sh"
+# shellcheck source=lib/disk.sh
+source "${LIB}/disk.sh"
+# shellcheck source=lib/images.sh
+source "${LIB}/images.sh"
+# shellcheck source=lib/cloudinit.sh
+source "${LIB}/cloudinit.sh"
+# shellcheck source=lib/xml.sh
+source "${LIB}/xml.sh"
+# shellcheck source=lib/network.sh
+source "${LIB}/network.sh"
+# shellcheck source=lib/console.sh
+source "${LIB}/console.sh"
+# shellcheck source=lib/vm.sh
+source "${LIB}/vm.sh"
+
+usage() {
+  cat <<EOF
+vm-manager - libvirt VM lifecycle
+
+USAGE:
+  vm-manager <subcommand> [args]
+
+SUBCOMMANDS:
+  create <name> [opts]      Create a VM or N replicas
+  redeploy <name>           Wipe root disk, redefine, restart
+  destroy <name> [-y]       Stop, undefine, delete all state
+  list                      Show vm-manager-managed VMs
+  ip <name>                 Print discovered IP
+  ssh <name> [-- cmd]       SSH to the VM
+  console <name>            Attach to serial console
+  images list               List cached cloud images
+  images pull <os>          Pre-fetch a cloud image
+  images rm <os> [--force]  Delete a cached cloud image
+
+Run 'vm-manager <sub> --help' for per-subcommand flags.
+EOF
+}
+
+usage_create() {
+  cat <<'EOF'
+vm-manager create <name> [opts]
+
+OPTIONS:
+  --os <name>              required: e.g. Fedora44, Ubuntu24.04
+  --cpus <n>               default 2
+  --memory <size>          default 2G; accepts 2G/2048M/2048
+  --disk <size>            root disk, default 20G
+  --data-disk <size>       repeatable additional disk
+  --nic <bridge=NAME>      repeatable; default one NIC on auto-detected bridge
+  --bridge <name>          override default NIC's bridge (no-op if --nic given)
+  --replicas <n>           default 1
+  --ssh-key <path>         default ~/.ssh/id_ed25519.pub
+  --user <username>        default per OS
+  --hostname <name>        default = VM name
+  --wait <seconds>         default 180
+  --no-verify              skip IP verification
+  --launch-security <type> sev | sev-es | sev-snp | tdx
+  --firmware <type>        bios | uefi | uefi-secure
+  --machine <type>         q35 | pc-i440fx
+  --cpu-mode <mode>        host-passthrough | host-model
+  --hugepages              enable 2M hugepages
+  --verbose                set -x
+EOF
+}
+
+cmd_create() {
+  local name="" os="" cpus=2 memory="2G" disk_size="20G"
+  local ssh_key="" user="" hostname="" wait_secs=180 no_verify="false"
+  local bridge="" replicas=1
+  local firmware="bios" machine="q35" cpu_mode="host-passthrough"
+  local launch_sec="" hugepages="false"
+  local -a data_disks=() nics=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --help) usage_create; return 0 ;;
+      --os) os="$2"; shift 2 ;;
+      --cpus) cpus="$2"; shift 2 ;;
+      --memory) memory="$2"; shift 2 ;;
+      --disk) disk_size="$2"; shift 2 ;;
+      --data-disk) data_disks+=("$2"); shift 2 ;;
+      --nic)
+        # Expect form bridge=NAME
+        local val="${2#bridge=}"; nics+=("$val"); shift 2 ;;
+      --bridge) bridge="$2"; shift 2 ;;
+      --replicas) replicas="$2"; shift 2 ;;
+      --ssh-key) ssh_key="$2"; shift 2 ;;
+      --user) user="$2"; shift 2 ;;
+      --hostname) hostname="$2"; shift 2 ;;
+      --wait) wait_secs="$2"; shift 2 ;;
+      --no-verify) no_verify="true"; shift ;;
+      --launch-security) launch_sec="$2"; shift 2 ;;
+      --firmware) firmware="$2"; shift 2 ;;
+      --machine) machine="$2"; shift 2 ;;
+      --cpu-mode) cpu_mode="$2"; shift 2 ;;
+      --hugepages) hugepages="true"; shift ;;
+      --verbose) set -x; shift ;;
+      -*) log_error "unknown flag: $1"; usage_create; return 2 ;;
+      *)
+        [[ -z "$name" ]] && name="$1" || { log_error "extra arg: $1"; return 2; }
+        shift ;;
+    esac
+  done
+
+  [[ -z "$name" ]] && { log_error "name required"; usage_create; return 2; }
+  [[ -z "$os"   ]] && { log_error "--os required";  usage_create; return 2; }
+  [[ -z "$ssh_key" ]] && ssh_key="$(default_ssh_key)" || true
+  require_ssh_key "$ssh_key"
+  [[ -z "$user" ]] && user="$(default_cloud_user "$os")"
+
+  preflight_commands
+  preflight_libvirt
+
+  # Resolve default bridge if no --nic provided.
+  if [[ ${#nics[@]} -eq 0 ]]; then
+    if [[ -n "$bridge" ]]; then
+      nics+=("$bridge")
+    else
+      nics+=("$(autodetect_bridge)")
+    fi
+  fi
+
+  # The first nic is also the "default bridge" passed to vm_create_one.
+  local default_bridge="${nics[0]}"
+
+  local extra_args=()
+  local d; for d in "${data_disks[@]:-}"; do
+    [[ -n "$d" ]] && extra_args+=(--data-disk "$d")
+  done
+  local n; for n in "${nics[@]}"; do
+    extra_args+=(--nic "$n")
+  done
+
+  vm_create "$name" "$replicas" \
+    "$os" "$cpus" "$memory" "$disk_size" "$ssh_key" "$user" \
+    "$default_bridge" "$wait_secs" "$no_verify" \
+    "$firmware" "$machine" "$cpu_mode" "$launch_sec" "$hugepages" \
+    "${extra_args[@]}"
+}
+
+cmd_redeploy() {
+  local assume_yes="false" name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --help) echo "vm-manager redeploy <name> [-y]"; return 0 ;;
+      -y) assume_yes="true"; shift ;;
+      *)
+        [[ -z "$name" ]] && name="$1" || { log_error "extra arg: $1"; return 2; }
+        shift ;;
+    esac
+  done
+  [[ -z "$name" ]] && { log_error "name required"; return 2; }
+  if [[ "$assume_yes" != "true" ]]; then
+    read -r -p "Redeploy ${name} (wipe disk0)? [y/N] " ans
+    [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]] || { log_info "aborted"; return 1; }
+  fi
+  preflight_commands
+  preflight_libvirt
+  vm_redeploy "$name"
+}
+
+cmd_destroy() {
+  local assume_yes="false" name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --help) echo "vm-manager destroy <name> [-y]"; return 0 ;;
+      -y) assume_yes="true"; shift ;;
+      *) [[ -z "$name" ]] && name="$1" || { log_error "extra arg: $1"; return 2; }; shift ;;
+    esac
+  done
+  [[ -z "$name" ]] && { log_error "name required"; return 2; }
+  preflight_libvirt
+  vm_destroy "$name" "$assume_yes"
+}
+
+cmd_images() {
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    list)  images_list ;;
+    pull)  images_pull "$1" ;;
+    rm)    images_rm "$@" ;;
+    *) log_error "unknown images subcommand: $sub"; return 2 ;;
+  esac
+}
+
+main() {
+  [[ $# -eq 0 ]] && { usage; exit 1; }
+  local sub="$1"; shift
+  case "$sub" in
+    -h|--help|help) usage ;;
+    create)   cmd_create "$@" ;;
+    redeploy) cmd_redeploy "$@" ;;
+    destroy)  cmd_destroy "$@" ;;
+    list)     vm_list ;;
+    ip)       vm_ip "$@" ;;
+    ssh)      vm_ssh "$@" ;;
+    console)  vm_console "$@" ;;
+    images)   cmd_images "$@" ;;
+    *) log_error "unknown subcommand: $sub"; usage; exit 2 ;;
+  esac
+}
+
+main "$@"
